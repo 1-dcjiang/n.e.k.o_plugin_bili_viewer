@@ -219,6 +219,20 @@
 > `NEKO_COOKIE_PLAIN_V1:` 标记而非裸明文，解密失败报 `COOKIE_DECRYPT_FAILED`
 > 而不是伪装成未登录。
 > 已知边界：私信三态/扩展开关仍以单测为主；扩展换固定 ID 后需用户重载一次。
+> v0.9.49 扩展层修复（Chrome / Edge / 360 三个版本同步，扩展升至 0.2.27）：
+> ① 窗口焦点门控真正生效：页面实况（标签 URL/标题、DOM 实况、可见画面截图）只在浏览器前台窗口推送，
+>    统一走 `getLastFocused` + 该窗口的 active 标签；旧版 `windowFocused` 只赋值不读取，后台窗口照样推，
+>    多窗口/多浏览器共存时会互相覆盖——v0.2.9 起写了但没落地的承诺。
+> ② 8765 端口身份握手：8765 是公共端口，任何本机程序都能监听。每次推送前先 GET
+>    `/api/extension-status`，只有返回插件契约 JSON（含 `online`/`error`）才推；被别的本机服务占用时
+>    一条都不发，避免把 B站 Cookie、截图、标签页音频喂给无关服务（例如同样监听 8765 的本地游戏服务器）。
+>    popup 会直接显示"8765 被其它程序占用（未推送任何数据）"。
+> ③ 只推 http/https 页面：`file://`、`about:blank`、`devtools://`、`chrome-extension://` 不再进入
+>    标签/截屏链路；截图改为 `captureVisibleTab(tab.windowId)`，不再截到别的窗口。
+> ④ 新增 `tests/test_extension_bridge.mjs`（6 项，vm + chrome API 桩）：失焦窗口、端口被占、本地文件、
+>    无焦点窗口四种场景均零推送；B站标签推送与截图窗口参数按预期。三个扩展共 15 个 JS 文件语法检查全过。
+> 验证边界：未在真实浏览器装载扩展做端到端（本机无图形会话，tabCapture 授权无法触发）；真实 B站、Cookie、
+> CDP 与写操作未执行。
 > v0.9.48 独立小号硬校验（防止拿主号冒充 YUI）：
 > ① `_resolve_account` 不再只看 yui 字符串是否非空：必须含 `SESSDATA`、能解析 `DedeUserID`，且 uid 与主号不同；空残 Cookie、旧登录态、与主号同号一律按“未配置”处理，默认回退 main。
 > ② `bili_yui_status` / `bili_accounts` / `bili_enter_live` / 自主运营 / YUI 专属动态/投稿/删除共用同一判定；同号或无效 yui 会明确提示“已忽略”，不会拉取昵称、不会启动自主运营、不会进入直播间。
