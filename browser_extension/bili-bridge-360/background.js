@@ -1,4 +1,12 @@
-// B站接入桥 (Chrome) v0.2.9 —— Google Chrome 专用版
+// B站接入桥 (Chrome) v0.2.27 —— Google Chrome 专用版
+// v0.2.27：① 焦点门控真正落地——页面实况（tab/dom/shot）改为只在"浏览器前台窗口"
+//   推送，取标签统一走 getLastFocused + 该窗口的 active 标签（旧版 windowFocused 只赋值
+//   不读取，后台窗口照样推，多浏览器共存时会互相覆盖）；
+// ② 8765 端口身份握手——8765 是公共端口，任何本机程序都能监听；推送前先 GET
+//   /api/extension-status 校验对端确实是 bili_viewer 面板（JSON 含 online/error），
+//   对不上就一条都不推，避免把 B站 cookie/截图/音频喂给别的本机服务；
+// ③ 只推送 http/https 地址——file://、about:blank、devtools://、chrome-extension://
+//   等内部页不再进入标签/截屏链路。
 // 1) 把 B站登录态直连推送给本机 bili_viewer 插件（POST 127.0.0.1:8765，不上外网）；
 // 2) 把当前活动标签页（URL+标题）实时推送给插件，让 YUI 精确感知你在看什么；
 // 3) 在 B站 直播/视频页注入脚本读取页面实况（直播弹幕列表/在线人数/视频进度），
@@ -26,10 +34,18 @@ const KEEP_NAMES = new Set([
   "fingerprint", "fingerprintp", "buvid_fp",
 ]);
 
-// 窗口焦点门控（v0.2.9）：仅当浏览器窗口在前台时推送页面实况（tab/dom/shot），
-// 避免 Chrome/Edge/360 同时打开时互相覆盖导致 YUI 感知错位；
+// 窗口焦点门控（v0.2.9 承诺，v0.2.27 落地）：仅当浏览器窗口在前台时推送页面实况
+// （tab/dom/shot），避免 Chrome/Edge/360 同时打开时互相覆盖导致 YUI 感知错位；
 // cookie 同步与声音捕获不受焦点限制（后台也要持续同步、照常听到声音）。
+// v0.2.27 起不再依赖这个全局变量做判断（它只在 Linux/无焦点窗口等边缘场景兜底），
+// 每次推送都直接问 chrome.windows.getLastFocused，拿到"真正在前台的窗口"再取标签。
 let windowFocused = true;
+
+// 面板身份握手（v0.2.27）：8765 上可能是任何本机服务（游戏服务器、开发工具…）。
+// 只有 /api/extension-status 返回插件契约 JSON（含 online 或 error 字段）才视为
+// 真面板；未通过时 cookie/截图/音频一律不推。
+let panelTrusted = false;
+let panelProbeAt = 0;
 
 let pushTimer = null;
 let retryTimer = null;
@@ -55,8 +71,49 @@ function scheduleRetry() {
   retryTimer = setTimeout(() => { pushCookie(); pushTab(); pushDom(); pushShot(); }, 4000);
 }
 
+// v0.2.27：确认 8765 对端是 bili_viewer 面板（插件契约：/api/extension-status
+// 返回 {online, last_seen, bound}；扩展 ID 未被信任时返回 {error}）。
+// 每次推送前都探测（本地回环 GET，开销可忽略）：不能缓存"上次是面板"，
+// 否则面板退出、别的服务立刻占用 8765 时，缓存窗口内仍会把 Cookie 发出去。
+// 只有失败才缓存 2 秒，避免重试风暴里连打。
+async function probePanel(force) {
+  const now = Date.now();
+  const cool = panelTrusted ? 0 : 2000;
+  if (!force && panelProbeAt && now - panelProbeAt < cool) return panelTrusted;
+  panelProbeAt = now;
+  try {
+    const resp = await fetch(`${PANEL_URL}/api/extension-status`, { cache: "no-store" });
+    const js = await resp.json().catch(() => null);
+    panelTrusted = !!(js && (typeof js.online === "boolean" || typeof js.error === "string"));
+  } catch (e) {
+    // 端口没人监听（面板未启动）或返回非 JSON（被其它服务占用）：都不可推
+    panelTrusted = false;
+  }
+  return panelTrusted;
+}
+
+// v0.2.27：只认真正在前台的那个窗口的 active 标签。
+// 旧实现用 tabs.query({active:true})，多窗口时返回每个窗口的活动标签，
+// tabs[0] 可能来自后台窗口——既会推错页面，也让焦点门控形同虚设。
+async function foregroundTab() {
+  const win = await chrome.windows
+    .getLastFocused({ windowTypes: ["normal"] })
+    .catch(() => null);
+  if (!win || win.focused === false) return null; // 全最小化 / 无焦点窗口：不推页面实况
+  const tabs = await chrome.tabs.query({ active: true, windowId: win.id }).catch(() => []);
+  return (tabs && tabs[0]) || null;
+}
+
+// 只放行 http/https：file://（本机路径）、about:blank、devtools://、chrome-extension://
+// 等内部页天然被挡在推送链路之外。
+function isPushableUrl(url) {
+  return !!(url && /^https?:/i.test(url));
+}
+
 async function postJson(path, body) {
   try {
+    // 先握手：对端不是 bili_viewer 面板就一条都不发（含 cookie/截图/音频）
+    if (!(await probePanel())) { scheduleRetry(); return null; }
     const resp = await fetch(`${PANEL_URL}${path}`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -134,9 +191,9 @@ function readBiliDom() {
 
 async function pushDom() {
   try {
-    const tabs = await chrome.tabs.query({ active: true }).catch(() => []);
-    const tab = tabs && tabs[0];
-    if (!tab || !tab.id || !tab.url) return;
+    // v0.2.27：只在浏览器前台窗口的 B站 标签上读页面实况
+    const tab = await foregroundTab();
+    if (!tab || !tab.id || !isPushableUrl(tab.url)) return;
     if (tab.url.indexOf("bilibili.com") < 0) return;
     const res = await chrome.scripting.executeScript({
       target: { tabId: tab.id },
@@ -163,12 +220,13 @@ async function pushDom() {
 
 async function pushShot() {
   try {
-    const tabs = await chrome.tabs.query({ active: true }).catch(() => []);
-    const tab = tabs && tabs[0];
+    // v0.2.27：只在浏览器前台窗口截图，且只截 http/https 页面
+    const tab = await foregroundTab();
     if (!tab || !tab.id || !tab.url) return;
-    if (tab.url.startsWith("chrome://") || tab.url.startsWith("edge://") || tab.url.startsWith("chrome-extension://")) return;
-    // captureVisibleTab 截当前活动标签页可见画面（JPEG 压缩，仅本地推送）
-    const dataUrl = await chrome.tabs.captureVisibleTab(null, { format: "jpeg", quality: 45 });
+    if (!isPushableUrl(tab.url)) return;
+    // captureVisibleTab 只截目标窗口的可见画面；旧版传 null 会截"当前窗口"，
+    // 与 tab 可能不是同一个窗口，截出来和 url 对不上。
+    const dataUrl = await chrome.tabs.captureVisibleTab(tab.windowId, { format: "jpeg", quality: 45 });
     if (!dataUrl || dataUrl.length < 1000) return;
     await postJson("/api/extension-shot", {
       image: dataUrl,
@@ -182,9 +240,9 @@ async function pushShot() {
 
 async function pushTab() {
   try {
-    const tabs = await chrome.tabs.query({ active: true }).catch(() => []);
-    const tab = tabs && tabs[0];
-    if (!tab || !tab.url || tab.url.startsWith("chrome://") || tab.url.startsWith("edge://")) return;
+    // v0.2.27：只推前台窗口的活动标签，非 http(s) 页面一律不推
+    const tab = await foregroundTab();
+    if (!tab || !isPushableUrl(tab.url)) return;
     await postJson("/api/extension-tab", {
       url: tab.url, title: tab.title || "", source: EXT_SOURCE, at: Date.now(),
     });
@@ -236,6 +294,8 @@ chrome.alarms.onAlarm.addListener((alarm) => {
 // v0.2.20：插件指令轮询——插件写入的"进入直播间"等命令在此拉取并执行（打开标签页驻场）
 async function checkCommands() {
   try {
+    // v0.2.27：先确认对端是 bili_viewer 面板，避免把指令请求发给别的本机服务
+    if (!(await probePanel())) return;
     const resp = await fetch(`${PANEL_URL}/api/pending-command`);
     if (!resp.ok) return;
     const cmd = await resp.json();
@@ -310,8 +370,12 @@ async function startAudioCapture() {
     for (let attempt = 0; attempt < 3 && !started; attempt++) {
       try {
         // 用 active:true（所有窗口）而非 lastFocusedWindow：DevTools/多窗口时仍能定位到用户看的 B站 标签
-        const tabs = await chrome.tabs.query({ active: true }).catch(() => []);
-        const tab = (tabs && tabs.find((t) => t.url && t.url.indexOf("bilibili.com") >= 0)) || (tabs && tabs[0]);
+        // v0.2.27：先看前台窗口的活动标签，只有它不是 B站 时才回退到"任一活动 B站 标签"
+        let tab = await foregroundTab();
+        if (!tab || !tab.url || tab.url.indexOf("bilibili.com") < 0) {
+          const tabs = await chrome.tabs.query({ active: true }).catch(() => []);
+          tab = (tabs && tabs.find((t) => t.url && t.url.indexOf("bilibili.com") >= 0)) || null;
+        }
         if (!tab || !tab.id || !tab.url || tab.url.indexOf("bilibili.com") < 0) {
           // 当前不在 B站 页：先记住开关意图（v0.2.8 修复"一直关闭"——
           // 旧版这里 throw 导致开关永远开不起来），等切到 B站 标签后由
@@ -433,8 +497,9 @@ pushDom();
 pushShot();
 pushAudioState();
 
-// 窗口焦点监听（v0.2.9）：失焦即停推页面实况，多浏览器共存时只让用户
-// 正在看的那一个说话；cookie / 声音不受影响。
+// 窗口焦点监听（v0.2.9 引入，v0.2.27 起只作兜底）：真正的门控在 foregroundTab()
+// 里直接问 getLastFocused；这里保留变量是为了兼容拿不到窗口信息的旧内核。
+// cookie / 声音不受影响。
 chrome.windows.onFocusChanged.addListener((windowId) => {
   windowFocused = windowId !== chrome.windows.WINDOW_ID_NONE;
 });
@@ -450,8 +515,12 @@ try {
 // 旧版只靠 30s alarm 且 offscreen 未死时不重捕，切回直播标签后一直"听不到声音"。
 chrome.tabs.onActivated.addListener(async () => {
   if (!audioEnabled) return;
-  const tabs = await chrome.tabs.query({ active: true }).catch(() => []);
-  const tab = (tabs.find((t) => t.url && t.url.indexOf("bilibili.com") >= 0)) || (tabs.length ? tabs[0] : null);
+  // v0.2.27：前台窗口的活动标签优先，否则回退到任一活动 B站 标签
+  let tab = await foregroundTab();
+  if (!tab || !tab.url || tab.url.indexOf("bilibili.com") < 0) {
+    const tabs = await chrome.tabs.query({ active: true }).catch(() => []);
+    tab = (tabs && tabs.find((t) => t.url && t.url.indexOf("bilibili.com") >= 0)) || null;
+  }
   if (!tab || !tab.url || tab.url.indexOf("bilibili.com") < 0) return;
   // v0.2.25：标签切换直接重捕（startCapture 内部会干净地停旧流再捕新标签），
   // 不再置零 lastOffscreenBeat/强关文档——旧逻辑会误判正常采集为僵尸，

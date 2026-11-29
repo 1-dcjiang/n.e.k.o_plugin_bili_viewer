@@ -12,9 +12,22 @@ async function refresh() {
   const au = document.getElementById("au");
   const btn = document.getElementById("btn");
   try {
-    const r = await fetch(`${PANEL_URL}/api/extension-status`);
-    const s = await r.json();
-    if (s.online) {
+    const r = await fetch(`${PANEL_URL}/api/extension-status`, { cache: "no-store" });
+    // v0.2.27：8765 是公共端口。返回的不是插件契约 JSON（online/error）时，
+    // 说明端口被别的本机程序占了——此时扩展一条数据都不会推（见 background probePanel）。
+    let s = null;
+    try { s = await r.json(); } catch (e) { s = null; }
+    const isPanel = !!(s && (typeof s.online === "boolean" || typeof s.error === "string"));
+    if (!isPanel) {
+      st.textContent = "8765 被其它程序占用（未推送任何数据）";
+      st.className = "bad";
+      at.textContent = "—";
+      tab.textContent = "—";
+    } else if (s.error) {
+      st.textContent = "面板拒绝：扩展 ID 未受信任";
+      st.className = "bad";
+      at.textContent = "—";
+    } else if (s.online) {
       st.textContent = "运行中（已连插件）";
       st.className = "ok";
       const d = s.last_seen ? new Date(s.last_seen).toLocaleTimeString() : "刚刚";
