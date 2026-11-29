@@ -274,7 +274,12 @@ def test_ext_package_has_all_six_files(pkg_name):
 @pytest.mark.parametrize("pkg_name", ["bili-bridge-chrome", "bili-bridge-edge", "bili-bridge-360"])
 def test_ext_manifest_has_audio_permissions(pkg_name):
     manifest = json.loads(_read_ext(pkg_name, "manifest.json"))
-    assert manifest["version"] == "0.2.26"
+    assert manifest["version"] == "0.2.27"
+    # v0.2.27：焦点门控与 8765 面板身份握手必须留在扩展里（防回退）
+    bg = _read_ext(pkg_name, "background.js")
+    assert "getLastFocused" in bg
+    assert "probePanel" in bg
+    assert "isPushableUrl" in bg
     # v0.9.38：固定扩展 ID 的公钥必须存在，且等价于面板唯一信任的 ID
     assert manifest.get("key")
     assert _ext_id_from_key(manifest["key"]) == "dafbbcelkodnlgmpjdaabcblddgicjhp"
